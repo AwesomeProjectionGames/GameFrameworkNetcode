@@ -1,96 +1,35 @@
-﻿using System;
-using System.Collections.Generic;
+#nullable enable
+
 using GameFramework;
-using GameFramework.Dependencies;
-using GameFramework.Events;
-using GameFramework.Identification;
 using Unity.Netcode;
+using UnityGameFrameworkImplementations.Core;
 
 namespace UnityGameFrameworkImplementations.Core.Netcode
 {
-    public class NetworkedGameModeState : NetBehaviour, IGameState, IEntityComponent
+    /// <summary>
+    /// Netcode game state implementation backed by the push-based <see cref="BaseGameState"/> registry.
+    /// Actors register/unregister synchronously in <see cref="NetworkedActor.OnNetworkSpawn"/> and
+    /// <see cref="NetworkedActor.OnNetworkDespawn"/>; change notifications are batched in <c>LateUpdate</c>.
+    /// </summary>
+    public class NetworkedGameModeState : BaseGameState
     {
-        public IEntity Entity { get; set; }
-        
-        public IEnumerable<IController> Controllers => _controllers;
-        public IEnumerable<IActor> Actors => _actors;
-        public Dictionary<string, IActor> ActorsById { get; } = new();
-
-        public event Action OnControllersChanged;
-        public event Action OnActorsChanged;
-
-        private int _oldSpawnedObjectsCount = 0;
-        private HashSet<IActor> _actors = new HashSet<IActor>();
-        private HashSet<IController> _controllers = new HashSet<IController>();
-
-        private void Update()
+        public override void OnNetworkSpawn()
         {
-            if (NetworkManager.Singleton?.SpawnManager == null)
-            {
-                if(_actors.Count > 0)
-                {
-                    _actors.Clear();
-                    ActorsById.Clear();
-                    OnActorsChanged?.Invoke();
-                    Entity.GlobalEventDispatcher()!.Publish(new OnActorsListChanges());
-                }
-                if (_controllers.Count > 0)
-                {
-                    _controllers.Clear();
-                    OnControllersChanged?.Invoke();
-                    Entity.GlobalEventDispatcher()!.Publish(new OnControllersListChanges());
-                }
-                return;
-            }
-            HashSet<NetworkObject> set = NetworkManager.Singleton.SpawnManager.SpawnedObjectsList;
-            if (set.Count != _oldSpawnedObjectsCount)
-            {
-                _oldSpawnedObjectsCount = set.Count;
-                HashSet<IActor> newActors = new HashSet<IActor>();
-                ActorsById.Clear();
-                foreach (var networkObject in set)
-                {
-                    if (networkObject.TryGetComponent<IActor>(out var actor))
-                    {
-                        newActors.Add(actor);
-                        ActorsById[actor.UUID] = actor;
-                    }
-                }
-                if (!newActors.SetEquals(_actors))
-                {
-                    _actors = newActors;
-                    OnActorsChanged?.Invoke();
-                    Entity.GlobalEventDispatcher()!.Publish(new OnActorsListChanges());
-                    
-                    // Update Controllers and Pawns based on the new actors
-                    HashSet<IController> newControllers = new HashSet<IController>();
-                    foreach (var actor in _actors)
-                    {
-                        if (actor is IController controller)
-                        {
-                            newControllers.Add(controller);
-                        }
-                    }
-                    if (!newControllers.SetEquals(_controllers))
-                    {
-                        _controllers = newControllers;
-                        OnControllersChanged?.Invoke();
-                        Entity.GlobalEventDispatcher()!.Publish(new OnControllersListChanges());
-                    }
-                }
-            }
+            base.OnNetworkSpawn();
+            SyncAlreadySpawnedActors();
         }
 
-        public T GetByID<T>(string id) where T : IHaveUUID
+        public void SyncAlreadySpawnedActors()
         {
-            if (typeof(T) == typeof(IActor))
+            if (NetworkManager?.SpawnManager == null) return;
+
+            foreach (NetworkObject netObj in NetworkManager.SpawnManager.SpawnedObjectsList)
             {
-                if (ActorsById.TryGetValue(id, out var actor))
+                if (netObj != null && netObj.IsSpawned && netObj.TryGetComponent<IActor>(out var actor))
                 {
-                    return (T)actor;
+                    RegisterActor(actor);
                 }
             }
-            return default!;
         }
     }
 }
