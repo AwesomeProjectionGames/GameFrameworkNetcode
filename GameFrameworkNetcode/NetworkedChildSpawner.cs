@@ -39,6 +39,7 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
             }
 
             GameObject instance = Instantiate(childPrefab, transform.position, transform.rotation);
+            if (instance.TryGetComponent<AbstractActor>(out var a)) a.SetPersistent(false);
             if (!instance.TryGetComponent(out NetworkObject childNetObj))
             {
                 Debug.LogError($"[{nameof(NetworkedChildSpawner)}] '{childPrefab.name}' has no NetworkObject component.", this);
