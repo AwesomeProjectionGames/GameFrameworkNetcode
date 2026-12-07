@@ -3,8 +3,8 @@
 using System;
 using AwesomeProjectionCoreUtils.Extensions;
 using GameFramework;
-using GameFramework.Dependencies;
-using MemoryPack;
+using Unity.Netcode;
+using Unity.Netcode.Components;
 using UnityEngine;
 using UnityGameFrameworkImplementations.BaseImplementation;
 
@@ -12,16 +12,12 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
 {
     /// <summary>
     /// The netcode implementation of a pawn.
-    /// Transform persistence is handled automatically via <see cref="TransformPersistence"/>.
+    /// Keeps <see cref="NetworkTransform"/> owner-authoritative: if the server invokes <see cref="Teleport"/>
+    /// on a pawn owned by a remote client, the teleport is forwarded to the owner via RPC so the owner
+    /// commits it locally without fighting transform authority.
     /// </summary>
     public abstract class NetworkedPawn : NetworkedActor, IPawn
     {
-        protected override void Awake()
-        {
-            base.Awake();
-            ComponentsContainerField.RegisterComponents(new object[] { new TransformPersistence(this) });
-        }
-
         #region Pawn
         [ReplicatedMethod]
         public void Respawn()
@@ -41,35 +37,46 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
             Teleport(tuple.Item1, tuple.Item2);
         }
 
+        /// <summary>
+        /// Teleports this pawn to <paramref name="location"/> and <paramref name="rotation"/>.
+        /// When called on the server for a pawn owned by a remote client, instructs the owning client
+        /// to perform the teleport locally so owner-authoritative <see cref="NetworkTransform"/> stays authoritative.
+        /// </summary>
         [ReplicatedMethod]
         public virtual void Teleport(Vector3 location, Quaternion rotation)
         {
+            if (IsSpawned && IsServer && !IsOwner)
+            {
+                TeleportOwnerRpc(location, rotation, RpcTarget.Single(OwnerClientId, RpcTargetUse.Temp));
+                return;
+            }
+
+            ApplyLocalTeleport(location, rotation);
+        }
+
+        [Rpc(SendTo.SpecifiedInParams)]
+        private void TeleportOwnerRpc(Vector3 location, Quaternion rotation, RpcParams rpcParams = default)
+        {
+            ApplyLocalTeleport(location, rotation);
+        }
+
+        /// <summary>
+        /// Applies the teleport locally on the authoritative transform owner (and commits to
+        /// <see cref="NetworkTransform"/> when present and writable). Override in physics pawns
+        /// to update the Rigidbody pose cleanly.
+        /// </summary>
+        protected virtual void ApplyLocalTeleport(Vector3 location, Quaternion rotation)
+        {
             transform.position = location;
             transform.rotation = rotation;
+            CommitNetworkTransformTeleport(location, rotation);
         }
-        #endregion
 
-        #region Persistence
-        public class TransformPersistence : ISerializedObject
+        protected void CommitNetworkTransformTeleport(Vector3 location, Quaternion rotation)
         {
-            private readonly NetworkedPawn _pawn;
-
-            public TransformPersistence(NetworkedPawn pawn)
+            if (TryGetComponent(out NetworkTransform netTransform) && netTransform.IsSpawned && netTransform.CanCommitToTransform)
             {
-                _pawn = pawn;
-            }
-
-            public byte[] Serialize()
-            {
-                var state = new PawnBaseState(_pawn.transform.position, _pawn.transform.rotation);
-                return MemoryPackSerializer.Serialize(state);
-            }
-
-            public void Deserialize(byte[] data)
-            {
-                if (data == null || data.Length == 0) return;
-                var state = MemoryPackSerializer.Deserialize<PawnBaseState>(data);
-                _pawn.Teleport(state.Position, state.Rotation);
+                netTransform.Teleport(location, rotation, transform.localScale);
             }
         }
         #endregion
