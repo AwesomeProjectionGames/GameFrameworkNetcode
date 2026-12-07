@@ -1,11 +1,17 @@
 #nullable enable
 
+using System;
+using System.Collections.Generic;
 using AwesomeProjectionCoreUtils.Extensions;
 using GameFramework;
+using GameFramework.Dependencies;
+using GameFramework.Events;
+using GameFramework.Identification;
 using GameFramework.SpawnPoint;
 using Unity.Netcode;
 using UnityEngine;
 using UnityGameFrameworkImplementations.BaseImplementation;
+using UnityGameFrameworkImplementations.BaseImplementation.Persistence;
 
 namespace UnityGameFrameworkImplementations.Core.Netcode
 {
@@ -77,22 +83,64 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
         }
 
         /// <summary>
-        /// Spawn a full player, inclusing Controller and optionnally spectate controller, and possess a pawn if a default pawn prefab is set.
+        /// Resolves a stable machine identifier for <paramref name="clientId"/>.
+        /// Override in online game modes to return a platform/account ID (Photon UserId, SteamId, UGS PlayerId).
         /// </summary>
-        /// <param name="clientId"></param>
+        protected virtual string Server_ResolveMachineKey(ulong clientId)
+        {
+            if (NetworkManager != null && clientId == NetworkManager.ServerClientId)
+            {
+                return "host";
+            }
+            return $"client_{clientId}"; //TODO: BAD! Client ID is NOT GUARANTEED!
+        }
+
+        private string Server_ComputeNextPlayerKey(ulong clientId, IController excludeController)
+        {
+            string machineKey = Server_ResolveMachineKey(clientId);
+            var usedKeys = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (IController ctrl in CurrentGameState.Controllers)
+            {
+                if (ReferenceEquals(ctrl, excludeController) || !ctrl.IsAlive()) continue;
+                if (ctrl.Machine.IsAlive() && ctrl.Machine.ClientId == clientId && !string.IsNullOrEmpty(ctrl.PlayerKey))
+                {
+                    usedKeys.Add(ctrl.PlayerKey);
+                }
+            }
+
+            int slot = 0;
+            while (usedKeys.Contains($"{machineKey}:{slot}"))
+            {
+                slot++;
+            }
+            return $"{machineKey}:{slot}";
+        }
+
+        /// <summary>
+        /// Spawn a full player, including Controller and optionally spectate controller, and possess a pawn if a default pawn prefab is set.
+        /// Publishes <see cref="OnPlayerControllerCreatedEvent"/> so external services (e.g. world persistence) can intercept default pawn spawning.
+        /// </summary>
         protected IController? Server_SpawnPlayer(ulong clientId)
         {
             var controllerGO = Server_SpawnOwnedPawn(clientId, defaultControllerPrefab, false);
             var controller = controllerGO?.GetComponent<IController>();
             if (controller == null) return null;
 
-            if (defaultPawnPrefab.IsAlive())
+            string playerKey = Server_ComputeNextPlayerKey(clientId, controller);
+            controller.SetPlayerKey(playerKey);
+
+            var evt = new OnPlayerControllerCreatedEvent(controller, playerKey);
+            Entity.GlobalEventDispatcher()?.Publish(evt);
+
+            if (!evt.SpawnHandled && defaultPawnPrefab.IsAlive())
             {
-                var pawn = Spawn(defaultPawnPrefab.GetComponent<IPawn>()) as IPawn;
+                var pawn = Spawn(defaultPawnPrefab!.GetComponent<IPawn>()) as IPawn;
                 if (pawn.IsAlive())
                 {
+                    controller.SetPrimaryBody(pawn);
                     pawn!.Respawn();
-                    controller.PossessActor(pawn);
+                    controller.PossessActor(pawn!);
                 }
             }
             return controller;
@@ -106,14 +154,27 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
         protected virtual void Server_HandleClientDisconnected(ulong clientId)
         {
             if (!IsServer) return;
-            foreach (var ctrl in CurrentGameState.Controllers)
+            var controllersSnapshot = new List<IController>(CurrentGameState.Controllers);
+            for (int i = 0; i < controllersSnapshot.Count; i++)
             {
-                if (((NetworkBehaviour)ctrl).OwnerClientId == clientId)
+                IController ctrl = controllersSnapshot[i];
+                if (!ctrl.IsAlive()) continue;
+                if (ctrl.Machine.IsAlive() && ctrl.Machine.ClientId == clientId)
                 {
-                    if(ctrl.ControlledActor.IsAlive()) ctrl.UnpossessActor();
-                    break;
+                    Entity.GlobalEventDispatcher()?.Publish(new OnPlayerDisconnectingEvent(ctrl));
+                    if (ctrl.ControlledActor.IsAlive()) ctrl.UnpossessActor();
+                    IPawn? oldBody = ctrl.PrimaryBody;
+                    ctrl.SetPrimaryBody(null);
+                    DespawnActor(oldBody);
                 }
             }
+        }
+
+        private static void DespawnActor(IActor? actor, bool destroy = true)
+        {
+            if (actor == null || !actor.IsAlive()) return;
+            NetworkObject? netObj = actor.GetNetworkObject();
+            if (netObj != null && netObj.IsSpawned) netObj.Despawn(destroy);
         }
 
         public ISpawnPoint GetSpawnPoint(IPawn pawn)
@@ -137,6 +198,51 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
             if (actor == null) return null;
             actor.Move(location, rotation);
             return actor;
+        }
+
+        /// <summary>
+        /// Server-only. Instantiates and network-spawns an actor from a saved <see cref="ActorSnapshot"/>,
+        /// resolving <see cref="ActorSnapshot.ResourcePath"/> (with optional redirects), placing it at the saved pose,
+        /// and forcing its <see cref="NetworkedActor.UUID"/> back to <see cref="ActorSnapshot.Uuid"/>.
+        /// </summary>
+        public IActor? Server_SpawnFromSnapshot(ActorSnapshot snapshot, ResourcePathRedirectMap? redirects = null, bool destroyWithScene = true)
+        {
+            if (!IsServer)
+            {
+                Debug.LogError($"{nameof(Server_SpawnFromSnapshot)} can only be called on the server.");
+                return null;
+            }
+
+            string path = redirects != null ? redirects.Resolve(snapshot.ResourcePath) : snapshot.ResourcePath;
+            if (string.IsNullOrEmpty(path))
+            {
+                Debug.LogWarning($"[{nameof(NetworkedGameMode)}] Cannot spawn snapshot actor '{snapshot.Uuid}': empty ResourcePath.");
+                return null;
+            }
+
+            GameObject? prefab = Resources.Load<GameObject>(path);
+            if (prefab == null)
+            {
+                Debug.LogWarning($"[{nameof(NetworkedGameMode)}] Cannot spawn snapshot actor '{snapshot.Uuid}': prefab not found at Resources/'{path}'.");
+                return null;
+            }
+
+            GameObject instance = Instantiate(prefab, snapshot.Position, snapshot.Rotation);
+            if (instance.TryGetComponent<NetworkedActor>(out var netActor) && !string.IsNullOrEmpty(snapshot.Uuid))
+            {
+                netActor.Server_PrepareUuid(snapshot.Uuid);
+            }
+
+            if (instance.TryGetComponent<NetworkObject>(out var netObj))
+            {
+                netObj.Spawn(destroyWithScene);
+            }
+            else
+            {
+                Debug.LogWarning($"[{nameof(NetworkedGameMode)}] Snapshot prefab '{path}' has no NetworkObject.", instance);
+            }
+
+            return instance.GetComponent<IActor>();
         }
 
         private GameObject? Server_SpawnOwnedPawn(ulong clientId, GameObject playerPrefab, bool destroyWithScene = true)
