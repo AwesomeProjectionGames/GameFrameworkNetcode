@@ -2,6 +2,7 @@
 using System;
 using AwesomeProjectionCoreUtils.Extensions;
 using GameFramework;
+using Unity.Collections;
 using Unity.Netcode;
 using UnityEngine;
 
@@ -13,6 +14,31 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
         public abstract string Name { get; }
         public IActor? ControlledActor { get; set; }
         public ISpectateController? SpectateController { get; set; }
+
+        /// <summary>
+        /// Stable persistent player identifier (independent of ephemeral NGO ClientId), used as key in savegames.
+        /// Server-authoritative.
+        /// </summary>
+        public string PlayerKey { get; private set; } = string.Empty;
+
+        private IPawn? _primaryBody;
+
+        /// <inheritdoc />
+        public IPawn? PrimaryBody => _primaryBody.IsAlive() ? _primaryBody : null;
+
+        /// <inheritdoc />
+        public void SetPlayerKey(string playerKey)
+        {
+            if (!IsServer || string.IsNullOrEmpty(playerKey)) return;
+            PlayerKey = playerKey;
+        }
+
+        /// <inheritdoc />
+        public void SetPrimaryBody(IPawn? body)
+        {
+            if (!IsServer) return;
+            _primaryBody = body;
+        }
 
         // Initializing with default (null) value
         private readonly NetworkVariable<NetworkObjectReference> _netControlledActorReference = new(
@@ -70,7 +96,12 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
                 return;
             }
 
-            // 3. Request Change via RPC
+            // 3. Apply synchronously on server or request via RPC from owner client
+            if (IsServer)
+            {
+                _netControlledActorReference.Value = networkBehaviour.NetworkObject;
+                return;
+            }
             RequestPossessActorRpc(networkBehaviour.NetworkObject);
         }
 
@@ -91,7 +122,12 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
                 return;
             }
 
-            // 3. Request Change via RPC
+            // 3. Apply synchronously on server or request via RPC from owner client
+            if (IsServer)
+            {
+                _netControlledActorReference.Value = default;
+                return;
+            }
             RequestUnpossessActorRpc();
         }
 
@@ -152,8 +188,8 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
             // We check if we had a locally tracked actor, or try to resolve the previous ID
             if (ControlledActor != null)
             {
-                // Logic cleanup
-                if (ControlledActor.IsOwned())
+                // Logic cleanup (server-authoritative ownership mutation)
+                if (IsServer && ControlledActor.Owner != null && ReferenceEquals(ControlledActor.Owner, this))
                 {
                     ControlledActor.RemoveOwner();
                 }
@@ -167,10 +203,9 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
             else
             {
                 IActor? previousActor = previousValue.GetActorFromNetworkObject();
-                if (previousActor != null && previousActor.IsAlive())
+                if (IsServer && previousActor != null && previousActor.IsAlive() && ReferenceEquals(previousActor.Owner, this))
                 {
-                    // Force cleanup just in case
-                    if (previousActor.IsOwned()) previousActor.RemoveOwner();
+                    previousActor.RemoveOwner();
                 }
             }
 
@@ -181,7 +216,7 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
             if (newActor != null && newActor.IsAlive())
             {
                 ControlledActor = newActor;
-                if (ControlledActor.IsOwned())
+                if (IsServer)
                 {
                     newActor.SetOwner(this);
                 }
