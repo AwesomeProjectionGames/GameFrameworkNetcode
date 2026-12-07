@@ -26,8 +26,27 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
         [UnityEngine.Serialization.FormerlySerializedAs("ownerReference")]
         public NetworkVariable<NetworkObjectReference> NetOwnerReference = new NetworkVariable<NetworkObjectReference>(writePerm: NetworkVariableWritePermission.Server, readPerm: NetworkVariableReadPermission.Everyone);
 
+        protected override bool UsesNetworkLifecycle => true;
+
+        private string? _pendingUuid;
+
+        /// <summary>
+        /// Server-only. Call between <c>Instantiate</c> and <c>NetworkObject.Spawn</c> to force the actor's
+        /// initial <see cref="UUID"/> (e.g., when restoring a dynamically spawned actor from a savegame snapshot).
+        /// </summary>
+        public void Server_PrepareUuid(string uuid)
+        {
+            if (IsSpawned)
+            {
+                Debug.LogError($"[{nameof(NetworkedActor)}] Server_PrepareUuid must be called before NetworkObject.Spawn().", this);
+                return;
+            }
+            _pendingUuid = uuid;
+        }
+
         public override void OnNetworkSpawn()
         {
+            NetUUID.OnValueChanged += HandleUuidChanged;
             NetOwnerReference.OnValueChanged += HandleOwnerChanged;
 
             // This is usefull only if it's an other client joining the game mid-session (and the ownerReference is already set but didn't trigger the event)
@@ -39,6 +58,8 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
             {
                 TryToChangeUUID(Server_GetUniqueUuid());
             }
+
+            this.GameMode()?.CurrentGameState?.RegisterActor(this);
         }
 
         /// <summary>
@@ -65,6 +86,13 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
         /// <returns>A unique UUID string.</returns>
         protected virtual string Server_GetUniqueUuid()
         {
+            if (!string.IsNullOrEmpty(_pendingUuid))
+            {
+                string forced = _pendingUuid!;
+                _pendingUuid = null;
+                return forced;
+            }
+
             if (NetworkObject != null && NetworkObject.IsSceneObject == true && TryGetSceneUuid(NetworkObject, out string sceneUuid))
             {
                 return sceneUuid;
@@ -76,11 +104,24 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
         public override void OnNetworkDespawn()
         {
             base.OnNetworkDespawn();
+            _pendingUuid = null;
+            NetUUID.OnValueChanged -= HandleUuidChanged;
             NetOwnerReference.OnValueChanged -= HandleOwnerChanged;
             if (_owner != null)
             {
                 _owner.OnAnyOwnerChanged -= HandleAnyOwnerChange;
             }
+            this.GameMode()?.CurrentGameState?.UnregisterActor(this);
+            if (NetworkObject != null && NetworkObject.IsSceneObject == true &&
+                NetworkManager != null && !NetworkManager.ShutdownInProgress)
+            {
+                gameObject.SetActive(false);
+            }
+        }
+
+        private void HandleUuidChanged(FixedString64Bytes previousValue, FixedString64Bytes newValue)
+        {
+            this.GameMode()?.CurrentGameState?.UpdateActorUuid(this, newValue.ToString());
         }
 
         [ReplicatedMethod]
@@ -93,6 +134,7 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
                 return false;
             }
             NetUUID.Value = newUUID;
+            this.GameMode()?.CurrentGameState?.UpdateActorUuid(this, newUUID);
             return true;
         }
 
@@ -120,6 +162,12 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
                 return;
             }
 
+            if (IsServer)
+            {
+                NetOwnerReference.Value = newOwnerNetBehaviour.NetworkObject;
+                return;
+            }
+
             RequestSetOwnerRpc(newOwnerNetBehaviour.NetworkObject);
         }
 
@@ -136,6 +184,13 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
                 Debug.LogError("Can only remove owner if it's already owned by the same player when not the server.");
                 return;
             }
+
+            if (IsServer)
+            {
+                NetOwnerReference.Value = new NetworkObjectReference();
+                return;
+            }
+
             RequestRemoveOwnerRpc();
         }
 
