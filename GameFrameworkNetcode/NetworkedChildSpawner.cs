@@ -47,7 +47,9 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
                 return;
             }
 
-            childNetObj.Spawn(destroyWithParent);
+            // Always pass destroyWithScene: false when destroyWithParent is true so OnNetworkDespawn
+            // is the single owner of child despawning (avoids double-despawn in NetworkSceneManager.LoadScene).
+            childNetObj.Spawn(destroyWithScene: false);
 
             if (NetworkObject != null && NetworkObject.IsSpawned)
             {
