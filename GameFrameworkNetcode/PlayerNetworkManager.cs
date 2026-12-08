@@ -6,7 +6,16 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
     {
         private void Start()
         {
-            StartHost();
+            if (NetworkManager.Singleton != null && NetworkManager.Singleton != this)
+            {
+                Destroy(gameObject);
+                return;
+            }
+
+            if (!IsListening)
+            {
+                StartHost();
+            }
         }
     }
 }
