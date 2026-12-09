@@ -406,4 +406,34 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
         }
 #endif
     }
+
+#if UNITY_EDITOR
+    [CustomEditor(typeof(EntitySpawner))]
+    public class EntitySpawnerEditor : Editor
+    {
+        public override void OnInspectorGUI()
+        {
+            DrawDefaultInspector();
+
+            var spawner = (EntitySpawner)target;
+            GameObject? prefab = spawner.Prefab;
+            if (prefab == null) return;
+
+            string assetPath = AssetDatabase.GetAssetPath(prefab);
+            if (!IsInResourcesFolder(assetPath))
+            {
+                EditorGUILayout.HelpBox(
+                    $"Prefab '{prefab.name}' is not inside a Resources folder (path: '{assetPath}'). " +
+                    "WorldPersistenceService will not be able to reload it via Resources.Load.",
+                    MessageType.Error);
+            }
+        }
+
+        private static bool IsInResourcesFolder(string assetPath)
+        {
+            if (string.IsNullOrEmpty(assetPath)) return false;
+            return assetPath.IndexOf("/Resources/", System.StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+    }
+#endif
 }
