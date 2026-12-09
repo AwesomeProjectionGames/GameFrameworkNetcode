@@ -307,6 +307,13 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
             Gizmos.color = new Color(0.2f, 0.85f, 1f, 0.75f);
             Gizmos.DrawWireSphere(transform.position, 0.25f);
             Gizmos.DrawRay(transform.position, transform.forward * 0.75f);
+
+            if (!Application.isPlaying && TryGetPreviewBounds(out Bounds bounds))
+            {
+                // Invisible solid cube so clicking the preview in Scene view selects this EntitySpawner.
+                Gizmos.color = new Color(0f, 0f, 0f, 0f);
+                Gizmos.DrawCube(bounds.center, bounds.size);
+            }
         }
 
         private const string WrapMenuPath = "GameObject/SandboxGameFramework/Wrap in EntitySpawner";
@@ -403,6 +410,41 @@ namespace UnityGameFrameworkImplementations.Core.Netcode
             instanceRoot = root;
             prefabAsset = asset;
             return true;
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            if (Application.isPlaying) return;
+            if (!TryGetPreviewBounds(out Bounds bounds)) return;
+
+            Gizmos.color = new Color(0.2f, 0.8f, 1f, 0.8f);
+            Gizmos.DrawWireCube(bounds.center, bounds.size);
+        }
+
+        private bool TryGetPreviewBounds(out Bounds bounds)
+        {
+            if (_previewInstance != null)
+            {
+                Renderer[] renderers = _previewInstance.GetComponentsInChildren<Renderer>();
+                if (renderers.Length > 0)
+                {
+                    bounds = renderers[0].bounds;
+                    for (int i = 1; i < renderers.Length; i++)
+                    {
+                        bounds.Encapsulate(renderers[i].bounds);
+                    }
+                    return true;
+                }
+            }
+
+            if (prefab != null)
+            {
+                bounds = new Bounds(transform.position, Vector3.one * 0.5f);
+                return true;
+            }
+
+            bounds = default;
+            return false;
         }
 #endif
     }
